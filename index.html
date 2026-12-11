@@ -18,6 +18,7 @@ button.main{background:var(--hud);color:#1a1200}
 </style>
 </head>
 <body>
+<video id="vid" playsinline muted autoplay style="position:fixed;inset:0;width:100%;height:100%;object-fit:cover;display:none"></video>
 <canvas id="c" aria-label="Turret view"></canvas>
 
 <style>
@@ -36,15 +37,20 @@ h1{font-size:38px;letter-spacing:.04em;color:var(--hud);text-transform:uppercase
 #menu{touch-action:pan-y}
 #opts{display:flex;flex-direction:column;gap:10px}#opts label{display:block;font-size:14px;text-align:left}#opts output{float:right;color:var(--hud)}
 #opts input{width:100%;height:34px;accent-color:var(--hud);touch-action:none}
+#run{display:flex;gap:8px}#run button{flex:1;font-size:14px;padding:12px 4px}
 #flips{display:flex;gap:8px}#flips button{flex:1;font-size:12px;padding:10px 4px}
 #recenter{position:fixed;right:calc(12px + env(safe-area-inset-right));bottom:calc(22px + env(safe-area-inset-bottom));padding:18px 20px;background:rgba(7,11,24,.7)}
 </style>
 <div id="menu"><div id="card">
   <h1 id="title">Tilt Turret</h1>
   <p id="msg">Hold the line. Shoot drones and tanks before they reach you. Watch the radar: they come from every side.</p>
-  <button id="goTilt" class="main hide">Play with tilt</button>
+  <button id="cont" class="main hide"></button>
+  <button id="goAR" class="main hide">Play AR: point your phone</button>
+  <button id="goTilt" class="hide">Play with lean</button>
   <button id="goDrag" class="main">Play with drag aim</button>
   <button id="resume" class="main hide">Resume</button>
+  <div id="run" class="hide"><button id="save">Save game</button><button id="restart">Restart</button><button id="home">Main menu</button></div>
+  <button id="camBtn" class="hide"></button>
   <div id="opts">
     <label>Left/right sensitivity <output id="sxv"></output><input id="sx" type="range" min="0.4" max="3" step="0.1"></label>
     <label>Up/down sensitivity <output id="syv"></output><input id="sy" type="range" min="0.4" max="3" step="0.1"></label>
@@ -57,8 +63,8 @@ h1{font-size:38px;letter-spacing:.04em;color:var(--hud);text-transform:uppercase
 <script>
 const $=id=>document.getElementById(id);
 const cv=$('c'),g=cv.getContext('2d');
-let W,H,F,DPR;
-function resize(){DPR=Math.min(devicePixelRatio||1,2);W=innerWidth;H=innerHeight;cv.width=W*DPR;cv.height=H*DPR;g.setTransform(DPR,0,0,DPR,0,0);F=Math.max(W,H)*0.72}
+let W,H,F,DPR,mode='drag';
+function resize(){DPR=Math.min(devicePixelRatio||1,2);W=innerWidth;H=innerHeight;cv.width=W*DPR;cv.height=H*DPR;g.setTransform(DPR,0,0,DPR,0,0);F=Math.max(W,H)*(mode==='ar'?0.78:0.72)}
 addEventListener('resize',resize);resize();
 
 const store={get(k,d){try{return localStorage.getItem(k)??d}catch(e){return d}},set(k,v){try{localStorage.setItem(k,v)}catch(e){}}};
@@ -66,10 +72,10 @@ const num=(k,d)=>{const v=parseFloat(store.get(k,d));return v>=.4&&v<=3?v:d};
 let sensX=num('tt-sx',1.5),sensY=num('tt-sy',1),flipX=store.get('tt-fx','0')==='1',invert=store.get('tt-inv','0')==='1',best=+store.get('tt-best',0);
 
 /* ---------- state ---------- */
-let S,yaw=0,pitch=0,running=false,mode='drag',firing=false,paused=false;
+let S,yaw=0,pitch=0,roll=0,yaw0=null,pose=null,running=false,firing=false,paused=false;
 function reset(){
   S={hp:100,score:0,wave:0,heat:0,hot:false,cool:0,enemies:[],parts:[],shots:[],queue:0,spawnT:0,banner:0,hurt:0,recoil:0,gap:1,hit:0,over:false};
-  yaw=0;pitch=0;
+  yaw=0;pitch=0;roll=0;yaw0=null;
 }
 reset();
 
@@ -98,6 +104,18 @@ function onOrient(e){
   tilt={roll:Math.atan2(-sx,Math.hypot(sy,uz))*180/Math.PI,pitch:Math.atan2(uz,sy)*180/Math.PI};
   gotTilt=true;
   if(!zero)zero={...tilt};
+  if(e.alpha!=null)pose=lookFrom(e.alpha*Math.PI/180,b,c,a);
+}
+// where the back camera points: heading, elevation and roll (world axes east, north, up)
+function lookFrom(al,be,ga,ang){
+  const cZ=Math.cos(al),sZ=Math.sin(al),cX=Math.cos(be),sX=Math.sin(be),cY=Math.cos(ga),sY=Math.sin(ga);
+  const x=[cZ*cY-sZ*sX*sY,cY*sZ+cZ*sX*sY,-cX*sY],y=[-cX*sZ,cZ*cX,sX];
+  const f=[-(cY*sZ*sX+cZ*sY),-(sZ*sY-cZ*cY*sX),-cX*cY];
+  const head=Math.atan2(f[0],f[1]),el=Math.asin(Math.max(-1,Math.min(1,f[2])));
+  const top=ang===90?x:ang===270?x.map(v=>-v):ang===180?y.map(v=>-v):y;
+  const r0=[Math.cos(head),-Math.sin(head),0],u0=[-Math.sin(el)*Math.sin(head),-Math.sin(el)*Math.cos(head),Math.cos(el)];
+  const dot=(p,q)=>p[0]*q[0]+p[1]*q[1]+p[2]*q[2];
+  return {head,el,roll:Math.atan2(dot(top,r0),dot(top,u0))};
 }
 addEventListener('orientationchange',()=>zero=null);
 if(screen.orientation&&screen.orientation.addEventListener)screen.orientation.addEventListener('change',()=>zero=null);
@@ -112,6 +130,21 @@ async function enableTilt(){
 }
 // lean amount -> turn rate: small dead zone, then ramps up
 function curve(d){const m=Math.abs(d)-1.5;return m<=0?0:Math.sign(d)*Math.pow(Math.min(m/22,1),1.1)}
+
+/* ---------- camera ---------- */
+let stream=null,camOn=store.get('tt-cam','1')==='1';
+async function startCam(){
+  if(!camOn||stream)return !!stream;
+  try{
+    stream=await navigator.mediaDevices.getUserMedia({video:{facingMode:'environment',width:{ideal:1280},height:{ideal:720}},audio:false});
+    $('vid').srcObject=stream;$('vid').style.display='block';await $('vid').play();
+  }catch(e){stopCam()}
+  return !!stream;
+}
+function stopCam(){
+  if(stream)stream.getTracks().forEach(t=>t.stop());
+  stream=null;$('vid').srcObject=null;$('vid').style.display='none';
+}
 
 /* ---------- world ---------- */
 const CAMY=3;
@@ -181,7 +214,12 @@ function update(dt){
   }
   yaw+=((keys.ArrowRight?1:0)-(keys.ArrowLeft?1:0))*1.8*dt;
   pitch+=((keys.ArrowUp?1:0)-(keys.ArrowDown?1:0))*1.1*dt;
-  pitch=Math.max(-.35,Math.min(.75,pitch));
+  if(mode==='ar'){
+    if(pose){
+      if(yaw0===null)yaw0=pose.head;
+      yaw=pose.head-yaw0;pitch=Math.max(-1.45,Math.min(1.45,pose.el));roll=pose.roll;
+    }
+  }else pitch=Math.max(-.35,Math.min(.75,pitch));
 
   S.gap+=dt;
   const want=firing||keys[' '];
@@ -206,7 +244,7 @@ function update(dt){
   S.banner-=dt;S.hurt-=dt;S.hit-=dt;S.recoil=Math.max(0,S.recoil-dt*9);
   if(S.hp<=0&&!S.over){
     S.over=true;S.hp=0;running=false;firing=false;
-    if(S.score>best){best=S.score;store.set('tt-best',best)}
+    keepBest();
     showMenu('over');
   }
 }
@@ -241,11 +279,9 @@ function drawDrone(e){
   faces.map(f=>({f,z:f.slice(0,3).reduce((s,p)=>s+toCam(...p)[2],0)})).sort((a,b)=>b.z-a.z)
     .forEach(({f})=>poly(f.slice(0,3),hot?'#fff':f[3],'#ff7ad9'));
 }
-function draw(){
-  cam();
-  const hz=H/2+Math.tan(pitch)*F;
+function scenery(hz,M){
   const sky=g.createLinearGradient(0,hz-H,0,hz);sky.addColorStop(0,'#05081a');sky.addColorStop(1,'#2a2358');
-  g.fillStyle=sky;g.fillRect(0,0,W,H);
+  g.fillStyle=sky;g.fillRect(-M,-M,W+2*M,H+2*M);
   g.fillStyle='#cfd9ff';
   for(const [az,el,s] of STARS){
     const p=toCam(Math.sin(az)*Math.cos(el)*500,CAMY+Math.sin(el)*500,Math.cos(az)*Math.cos(el)*500);
@@ -258,11 +294,18 @@ function draw(){
     const A=[Math.sin(a)*R,0,Math.cos(a)*R],B=[Math.sin(b)*R,0,Math.cos(b)*R];
     poly([A,B,[B[0],ridge(b),B[2]],[A[0],ridge(a),A[2]]],'#17183a','#17183a');
   }
-  g.fillStyle='#0b1020';g.fillRect(0,hz,W,H);
+  g.fillStyle='#0b1020';g.fillRect(-M,hz,W+2*M,1e5);
   g.beginPath();g.strokeStyle='rgba(80,150,255,.28)';g.lineWidth=1;
   for(let v=-96;v<=96;v+=12){for(let u=-96;u<96;u+=12){line3([v,0,u],[v,0,u+12]);line3([u,0,v],[u+12,0,v])}}
   g.stroke();
 
+}
+function draw(){
+  cam();
+  const hz=H/2+Math.tan(pitch)*F,M=W+H;
+  g.clearRect(0,0,W,H);
+  g.save();g.translate(W/2,H/2);g.rotate(-roll);g.translate(-W/2,-H/2);
+  if(!stream)scenery(hz,M);
   const things=S.enemies.map(e=>({e,z:toCam(e.x,e.y,e.z)[2]})).filter(t=>t.z>1).sort((a,b)=>b.z-a.z);
   for(const {e,z} of things){
     e.air?drawDrone(e):drawTank(e);
@@ -270,7 +313,20 @@ function draw(){
   }
   for(const p of S.parts){const c=toCam(p.x,p.y,p.z);if(c[2]<1)continue;const q=proj(c),s=Math.min(9,.28*F/c[2]+1);g.fillStyle=p.col;g.fillRect(q[0]-s/2,q[1]-s/2,s,s)}
 
+  g.restore();
   drawGun();drawHud();
+  if(running&&!paused)pointer();
+}
+// arrow toward the closest enemy when it is off screen
+function pointer(){
+  let near=null,nd=1e9;
+  for(const e of S.enemies){const d=Math.hypot(e.x,e.z);if(d<nd){near=e;nd=d}}
+  if(!near)return;
+  const p=toCam(near.x,near.air?near.y:1,near.z);
+  if(p[2]>1){const q=proj(p);if(Math.abs(q[0]-W/2)<W*.45&&Math.abs(q[1]-H/2)<H*.4)return}
+  const a=(p[2]>0?Math.atan2(-p[1],p[0]):p[0]>=0?0:Math.PI)-roll,r=Math.min(W,H)*.32;
+  g.save();g.translate(W/2+Math.cos(a)*r,H/2+Math.sin(a)*r);g.rotate(a);
+  g.fillStyle='#ff5266';g.beginPath();g.moveTo(18,0);g.lineTo(-8,-13);g.lineTo(-8,13);g.closePath();g.fill();g.restore();
 }
 function drawGun(){
   const cx=W/2,k=Math.min(W,H)/390,r=S.recoil*14*k;
@@ -323,11 +379,24 @@ function frame(t){
 }
 requestAnimationFrame(frame);
 
+/* ---------- save ---------- */
+const INTRO=$('msg').textContent;
+function readSave(){
+  try{const d=JSON.parse(store.get('tt-save','null'));return d&&d.S&&Array.isArray(d.S.enemies)?d:null}catch(e){return null}
+}
+function writeSave(){
+  const {hp,score,wave,heat,hot,queue,spawnT,enemies}=S;
+  const text=JSON.stringify({mode,yaw,pitch,S:{hp,score,wave,heat,hot,queue,spawnT,enemies}});
+  store.set('tt-save',text);
+  return store.get('tt-save',null)===text;
+}
+function keepBest(){if(S.score>best){best=S.score;store.set('tt-best',best)}}
+
 /* ---------- menus ---------- */
 const framed=window.self!==window.top;
 const canTilt=matchMedia('(pointer:coarse)').matches;
-$('note').textContent=canTilt?'Tilt: lean left or right to turn, tip forward or back to aim down or up. Hold the screen to fire. (v3)'
-  :'Drag to aim and hold FIRE. Tilt needs a phone. (v3)';
+$('note').textContent=canTilt?'AR: turn and point your phone to aim. Lean: tip the phone to steer, using the sliders below. Hold the screen to fire. (v6)'
+  :'Drag to aim and hold FIRE. Tilt needs a phone. (v6)';
 // only explain a block after the sensor has actually been tried
 function whyNoTilt(){
   if(!isSecureContext)return 'No tilt: this address is not https. Open the game from an https link.';
@@ -340,38 +409,71 @@ function labels(){
   $('flipx').textContent='Left/right: '+(flipX?'Flipped':'Normal');$('inv').textContent='Up/down: '+(invert?'Flipped':'Normal');
 }
 function showMenu(kind){
+  stopCam();
   top_=Math.max(14,safeTop()-4);
   $('menu').classList.remove('hide');$('recenter').classList.add('hide');$('fire').classList.add('hide');$('pause').classList.add('hide');
-  const p=kind==='pause';
+  const p=kind==='pause',start=kind==='start',saved=readSave();
   $('title').textContent=p?'Paused':kind==='over'?'Turret down':'Tilt Turret';
+  if(start)$('msg').textContent=INTRO;
+  $('cont').classList.toggle('hide',!(start&&saved));
+  if(saved)$('cont').textContent=`Continue: wave ${saved.S.wave}, score ${saved.S.score}`;
+  $('run').classList.toggle('hide',start);
+  $('save').classList.toggle('hide',!p);$('save').textContent='Save game';
   if(kind==='over')$('msg').textContent=`Score ${S.score}, wave ${S.wave}. Best ${best}.`;
   if(p)$('msg').textContent=`Score ${S.score}, wave ${S.wave}.`;
   $('resume').classList.toggle('hide',!p);
-  $('goDrag').classList.toggle('hide',p);
-  $('goTilt').classList.toggle('hide',p||!canTilt);
+  $('goDrag').classList.toggle('hide',!start);
+  $('goTilt').classList.toggle('hide',!start||!canTilt);
+  $('goAR').classList.toggle('hide',!start||!canTilt);
+  $('camBtn').classList.toggle('hide',!canTilt||!(start||(p&&mode==='ar')));
   $('goDrag').classList.toggle('main',!canTilt);
-  $('opts').classList.toggle('hide',!canTilt);
-  $('center').classList.toggle('hide',!(p&&mode==='tilt'));
+  $('opts').classList.toggle('hide',!canTilt||kind==='over');
+  $('center').classList.toggle('hide',!(p&&mode!=='drag'));
 }
 function play(){
   $('menu').classList.add('hide');$('pause').classList.remove('hide');
-  $('fire').classList.toggle('hide',mode==='tilt');$('recenter').classList.toggle('hide',mode!=='tilt');
+  $('fire').classList.toggle('hide',mode!=='drag');$('recenter').classList.toggle('hide',mode==='drag');
+  resize();
   paused=false;running=true;firing=false;
 }
-$('goDrag').onclick=()=>{audio();mode='drag';reset();play()};
-$('goTilt').onclick=async()=>{
-  audio();$('msg').textContent='Hold the phone how you want to play. That position becomes center.';
-  if(await enableTilt()){mode='tilt';reset();zero=null;play()}
-  else $('msg').textContent=whyNoTilt();
+let starting=false;
+async function begin(m,data){
+  if(starting)return;starting=true;
+  audio();
+  if(m!=='drag'){
+    $('msg').textContent=m==='ar'?'Starting. Face the way you want to be forward.':'Hold the phone how you want to play. That position becomes center.';
+    mode='drag';
+    if(!await enableTilt()||(m==='ar'&&!pose)){
+      $('msg').textContent=m==='ar'&&!framed?'No motion signal for AR on this phone or browser.':whyNoTilt();
+      starting=false;return;
+    }
+  }
+  mode=m;reset();
+  if(data){Object.assign(S,data.S);yaw=data.yaw||0;pitch=data.pitch||0}
+  if(m==='ar')await startCam();
+  zero=null;play();starting=false;
+}
+$('goAR').onclick=()=>begin('ar');
+$('goTilt').onclick=()=>begin('tilt');
+$('goDrag').onclick=()=>begin('drag');
+$('cont').onclick=()=>{const d=readSave();if(d)begin(canTilt?d.mode:'drag',d)};
+$('save').onclick=()=>{keepBest();$('save').textContent=writeSave()?'Saved':'Save failed'};
+$('restart').onclick=()=>{keepBest();begin(mode)};
+// leaving mid-run saves it first, so nothing is lost
+$('home').onclick=()=>{
+  keepBest();if(!S.over)writeSave();
+  running=false;paused=false;firing=false;reset();showMenu('start');
 };
-$('resume').onclick=()=>{audio();zero=null;play()};
-$('center').onclick=()=>{zero=null;play()};
+$('resume').onclick=async()=>{audio();zero=null;if(mode==='ar')await startCam();play()};
+$('center').onclick=async()=>{zero=null;yaw0=null;if(mode==='ar')await startCam();play()};
 $('pause').onclick=()=>{paused=true;firing=false;showMenu('pause')};
 $('sx').oninput=e=>{sensX=+e.target.value;store.set('tt-sx',sensX);labels()};
 $('sy').oninput=e=>{sensY=+e.target.value;store.set('tt-sy',sensY);labels()};
+const camLabel=()=>$('camBtn').textContent='AR background: '+(camOn?'Real life':'Game');camLabel();
+$('camBtn').onclick=()=>{camOn=!camOn;store.set('tt-cam',camOn?'1':'0');camLabel()};
 $('flipx').onclick=()=>{flipX=!flipX;store.set('tt-fx',flipX?'1':'0');labels()};
 // pointerdown so it works while the other thumb is holding fire
-$('recenter').addEventListener('pointerdown',e=>{e.preventDefault();if(tilt)zero={...tilt};buzz(20)});
+$('recenter').addEventListener('pointerdown',e=>{e.preventDefault();if(tilt)zero={...tilt};yaw0=null;buzz(20)});
 $('inv').onclick=()=>{invert=!invert;store.set('tt-inv',invert?'1':'0');labels()};
 document.addEventListener('visibilitychange',()=>{if(document.hidden&&running&&!paused)$('pause').onclick()});
 labels();showMenu('start');
@@ -380,7 +482,7 @@ labels();showMenu('start');
 let drag=null,fireId=null;
 $('fire').addEventListener('pointerdown',e=>{e.preventDefault();fireId=e.pointerId;firing=true});
 cv.addEventListener('pointerdown',e=>{
-  if(mode==='tilt'){fireId=e.pointerId;firing=true}
+  if(mode!=='drag'){fireId=e.pointerId;firing=true}
   else if(!drag)drag={id:e.pointerId,x:e.clientX,y:e.clientY};
 });
 addEventListener('pointermove',e=>{
