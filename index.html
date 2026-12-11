@@ -1,0 +1,398 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no,viewport-fit=cover">
+<title>Tilt Turret</title>
+<meta name="claude:search" content="Tilt Turret is a first-person turret defense game for phones. Lean the phone or drag to swing the gun around, and shoot incoming drones and tanks across waves. Neon night battlefield with a radar and an overheating cannon.">
+<style>
+/* night battlefield: deep navy, amber HUD, red threats */
+:root{--bg:#070b18;--hud:#ffc54d;--ink:#e9efff;--dim:#93a0c4;--bad:#ff5266}
+*{box-sizing:border-box;margin:0;padding:0;-webkit-user-select:none;user-select:none;-webkit-touch-callout:none;-webkit-tap-highlight-color:transparent}
+html,body{height:100%;overflow:hidden;background:var(--bg);color:var(--ink);font:15px/1.4 system-ui,sans-serif;touch-action:none}
+@media (prefers-reduced-motion:reduce){*,*::before,*::after{animation:none!important;transition:none!important}}
+canvas{position:fixed;inset:0;width:100%;height:100%;display:block}
+button{font:700 16px system-ui,sans-serif;border:2px solid var(--hud);border-radius:12px;background:transparent;color:var(--hud);padding:13px 18px;cursor:pointer}
+button.main{background:var(--hud);color:#1a1200}
+.hide{display:none!important}
+</style>
+</head>
+<body>
+<canvas id="c" aria-label="Turret view"></canvas>
+
+<style>
+#fire{position:fixed;right:calc(18px + env(safe-area-inset-right));bottom:calc(22px + env(safe-area-inset-bottom));width:96px;height:96px;border-radius:50%;background:rgba(255,82,102,.3);border-color:var(--bad);color:#fff}
+#pause{position:fixed;left:calc(12px + env(safe-area-inset-left));bottom:calc(22px + env(safe-area-inset-bottom));padding:10px 14px;background:rgba(7,11,24,.7)}
+</style>
+<button id="fire" class="hide">FIRE</button>
+<button id="pause" class="hide">Pause</button>
+<button id="recenter" class="hide">Re-center</button>
+
+<style>
+#menu{position:fixed;inset:0;display:flex;overflow:auto;padding:calc(16px + env(safe-area-inset-top)) 20px calc(16px + env(safe-area-inset-bottom));background:rgba(7,11,24,.86)}
+#card{margin:auto;max-width:340px;width:100%;display:flex;flex-direction:column;gap:12px;text-align:center}
+h1{font-size:38px;letter-spacing:.04em;color:var(--hud);text-transform:uppercase}
+#msg{color:var(--ink)} #note{color:var(--dim);font-size:13px}
+#menu{touch-action:pan-y}
+#opts{display:flex;flex-direction:column;gap:10px}#opts label{display:block;font-size:14px;text-align:left}#opts output{float:right;color:var(--hud)}
+#opts input{width:100%;height:34px;accent-color:var(--hud);touch-action:none}
+#flips{display:flex;gap:8px}#flips button{flex:1;font-size:12px;padding:10px 4px}
+#recenter{position:fixed;right:calc(12px + env(safe-area-inset-right));bottom:calc(22px + env(safe-area-inset-bottom));padding:18px 20px;background:rgba(7,11,24,.7)}
+</style>
+<div id="menu"><div id="card">
+  <h1 id="title">Tilt Turret</h1>
+  <p id="msg">Hold the line. Shoot drones and tanks before they reach you. Watch the radar: they come from every side.</p>
+  <button id="goTilt" class="main hide">Play with tilt</button>
+  <button id="goDrag" class="main">Play with drag aim</button>
+  <button id="resume" class="main hide">Resume</button>
+  <div id="opts">
+    <label>Left/right sensitivity <output id="sxv"></output><input id="sx" type="range" min="0.4" max="3" step="0.1"></label>
+    <label>Up/down sensitivity <output id="syv"></output><input id="sy" type="range" min="0.4" max="3" step="0.1"></label>
+    <div id="flips"><button id="flipx"></button><button id="inv"></button></div>
+  </div>
+  <button id="center" class="hide">Re-center tilt</button>
+  <p id="note"></p>
+</div></div>
+
+<script>
+const $=id=>document.getElementById(id);
+const cv=$('c'),g=cv.getContext('2d');
+let W,H,F,DPR;
+function resize(){DPR=Math.min(devicePixelRatio||1,2);W=innerWidth;H=innerHeight;cv.width=W*DPR;cv.height=H*DPR;g.setTransform(DPR,0,0,DPR,0,0);F=Math.max(W,H)*0.72}
+addEventListener('resize',resize);resize();
+
+const store={get(k,d){try{return localStorage.getItem(k)??d}catch(e){return d}},set(k,v){try{localStorage.setItem(k,v)}catch(e){}}};
+const num=(k,d)=>{const v=parseFloat(store.get(k,d));return v>=.4&&v<=3?v:d};
+let sensX=num('tt-sx',1.5),sensY=num('tt-sy',1),flipX=store.get('tt-fx','0')==='1',invert=store.get('tt-inv','0')==='1',best=+store.get('tt-best',0);
+
+/* ---------- state ---------- */
+let S,yaw=0,pitch=0,running=false,mode='drag',firing=false,paused=false;
+function reset(){
+  S={hp:100,score:0,wave:0,heat:0,hot:false,cool:0,enemies:[],parts:[],shots:[],queue:0,spawnT:0,banner:0,hurt:0,recoil:0,gap:1,hit:0,over:false};
+  yaw=0;pitch=0;
+}
+reset();
+
+/* ---------- sound ---------- */
+let ac;
+function audio(){try{ac=ac||new (window.AudioContext||window.webkitAudioContext)();ac.resume()}catch(e){}}
+function tone(f0,f1,dur,vol,type){
+  if(!ac)return;const o=ac.createOscillator(),a=ac.createGain(),t=ac.currentTime;
+  o.type=type;o.frequency.setValueAtTime(f0,t);o.frequency.exponentialRampToValueAtTime(f1,t+dur);
+  a.gain.setValueAtTime(vol,t);a.gain.exponentialRampToValueAtTime(.001,t+dur);
+  o.connect(a).connect(ac.destination);o.start(t);o.stop(t+dur);
+}
+const buzz=ms=>{try{navigator.vibrate&&navigator.vibrate(ms)}catch(e){}};
+
+/* ---------- tilt ---------- */
+let tilt=null,zero=null,gotTilt=false;
+function screenAngle(){return ((screen.orientation&&screen.orientation.angle)??window.orientation??0+360)%360}
+function onOrient(e){
+  if(e.beta==null||e.gamma==null)return;
+  const b=e.beta*Math.PI/180,c=e.gamma*Math.PI/180;
+  // "up" in device coordinates, then rotated into screen coordinates
+  const ux=-Math.cos(b)*Math.sin(c),uy=Math.sin(b),uz=Math.cos(b)*Math.cos(c);
+  let a=screenAngle();if(a<0)a+=360;
+  let sx=ux,sy=uy;
+  if(a===90){sx=-uy;sy=ux}else if(a===270){sx=uy;sy=-ux}else if(a===180){sx=-ux;sy=-uy}
+  tilt={roll:Math.atan2(-sx,Math.hypot(sy,uz))*180/Math.PI,pitch:Math.atan2(uz,sy)*180/Math.PI};
+  gotTilt=true;
+  if(!zero)zero={...tilt};
+}
+addEventListener('orientationchange',()=>zero=null);
+if(screen.orientation&&screen.orientation.addEventListener)screen.orientation.addEventListener('change',()=>zero=null);
+async function enableTilt(){
+  const D=window.DeviceOrientationEvent;
+  if(!D)return false;
+  try{if(D.requestPermission)await D.requestPermission()}catch(e){}
+  addEventListener('deviceorientation',onOrient);
+  zero=null;gotTilt=false;
+  await new Promise(r=>setTimeout(r,900));
+  return gotTilt;
+}
+// lean amount -> turn rate: small dead zone, then ramps up
+function curve(d){const m=Math.abs(d)-1.5;return m<=0?0:Math.sign(d)*Math.pow(Math.min(m/22,1),1.1)}
+
+/* ---------- world ---------- */
+const CAMY=3;
+let cy_,sy_,cp,sp;
+function cam(){cy_=Math.cos(yaw);sy_=Math.sin(yaw);cp=Math.cos(pitch);sp=Math.sin(pitch)}
+function toCam(x,y,z){
+  y-=CAMY;
+  const x1=x*cy_-z*sy_,z1=x*sy_+z*cy_;
+  return [x1,y*cp-z1*sp,y*sp+z1*cp];
+}
+const proj=p=>[W/2+p[0]/p[2]*F,H/2-p[1]/p[2]*F];
+function line3(a,b){
+  let p=toCam(...a),q=toCam(...b);const n=.5;
+  if(p[2]<n&&q[2]<n)return;
+  if(p[2]<n||q[2]<n){const t=(n-p[2])/(q[2]-p[2]),m=[p[0]+(q[0]-p[0])*t,p[1]+(q[1]-p[1])*t,n];if(p[2]<n)p=m;else q=m}
+  const A=proj(p),B=proj(q);g.moveTo(A[0],A[1]);g.lineTo(B[0],B[1]);
+}
+
+/* ---------- enemies ---------- */
+function spawn(){
+  const air=Math.random()<Math.min(.35+S.wave*.04,.65);
+  // first wave starts in front so the player sees something right away
+  const a=S.wave===1?(Math.random()-.5)*1.6:Math.random()*Math.PI*2;
+  const d=air?75+Math.random()*20:65+Math.random()*20;
+  S.enemies.push({air,x:Math.sin(a)*d,z:Math.cos(a)*d,y:air?9+Math.random()*12:0,
+    hp:air?2:5,max:air?2:5,r:air?1.7:2.4,spd:(air?5.5:3.2)*(1+S.wave*.07),t:Math.random()*9,flash:0});
+}
+function nextWave(){
+  S.wave++;S.queue=4+S.wave*2;S.spawnT=.6;S.banner=2.2;
+  if(S.wave>1)S.hp=Math.min(100,S.hp+15);
+}
+function boom(x,y,z,n,col){
+  for(let i=0;i<n;i++)S.parts.push({x,y,z,vx:(Math.random()-.5)*16,vy:Math.random()*12-2,vz:(Math.random()-.5)*16,life:.4+Math.random()*.6,col});
+}
+
+/* ---------- shooting ---------- */
+function shoot(){
+  S.gap=0;S.heat+=.045;S.recoil=1;
+  if(S.heat>=1){S.heat=1;S.hot=true;tone(220,90,.4,.15,'square')}
+  tone(190,55,.09,.12,'sawtooth');
+  cam();
+  let hit=null,hd=1e9;
+  for(const e of S.enemies){
+    const p=toCam(e.x,e.air?e.y:1.1,e.z);if(p[2]<1)continue;
+    const q=proj(p),off=Math.hypot(q[0]-W/2,q[1]-H/2);
+    // forgiving hit circle, since tilt aiming is wobbly
+    if(off<Math.max(e.r*F/p[2],22)&&p[2]<hd){hit=e;hd=p[2]}
+  }
+  S.shots.push({life:.07,side:S.shots.length%2?1:-1});
+  if(hit){
+    hit.hp--;hit.flash=.08;S.hit=.12;
+    boom(hit.x,hit.air?hit.y:1.4,hit.z,4,'#ffd27a');
+    if(hit.hp<=0){
+      boom(hit.x,hit.air?hit.y:1.2,hit.z,34,hit.air?'#ff7ad9':'#ff9a3d');
+      S.score+=hit.air?100:150;S.enemies.splice(S.enemies.indexOf(hit),1);
+      tone(120,30,.45,.3,'square');buzz(25);
+    }
+  }
+}
+
+/* ---------- update ---------- */
+const keys={};
+function update(dt){
+  if(mode==='tilt'&&tilt&&zero){
+    yaw-=curve(tilt.roll-zero.roll)*2.5*sensX*dt*(flipX?-1:1);
+    pitch-=curve(tilt.pitch-zero.pitch)*1.3*sensY*dt*(invert?-1:1);
+  }
+  yaw+=((keys.ArrowRight?1:0)-(keys.ArrowLeft?1:0))*1.8*dt;
+  pitch+=((keys.ArrowUp?1:0)-(keys.ArrowDown?1:0))*1.1*dt;
+  pitch=Math.max(-.35,Math.min(.75,pitch));
+
+  S.gap+=dt;
+  const want=firing||keys[' '];
+  if(want&&!S.hot&&S.gap>.12)shoot();
+  S.heat=Math.max(0,S.heat-dt*(S.hot?.45:want?.05:.38));
+  if(S.hot&&S.heat<.25)S.hot=false;
+
+  if(S.queue>0){S.spawnT-=dt;if(S.spawnT<=0){spawn();S.queue--;S.spawnT=Math.max(.55,2.4-S.wave*.18)}}
+  else if(!S.enemies.length)nextWave();
+
+  for(let i=S.enemies.length-1;i>=0;i--){
+    const e=S.enemies[i],d=Math.hypot(e.x,e.z);e.t+=dt;e.flash-=dt;
+    e.x-=e.x/d*e.spd*dt;e.z-=e.z/d*e.spd*dt;
+    if(e.air){e.y+=Math.sin(e.t*2.4)*dt*1.6;if(d<30)e.y+=(CAMY+.5-e.y)*dt*.6}
+    if(d<5){
+      S.hp-=e.air?12:22;S.hurt=.5;S.enemies.splice(i,1);boom(e.x,2,e.z,24,'#ff5266');
+      tone(80,25,.6,.4,'sawtooth');buzz(160);
+    }
+  }
+  for(let i=S.parts.length-1;i>=0;i--){const p=S.parts[i];p.life-=dt;p.x+=p.vx*dt;p.y+=p.vy*dt;p.z+=p.vz*dt;p.vy-=14*dt;if(p.life<=0)S.parts.splice(i,1)}
+  S.shots.forEach(s=>s.life-=dt);S.shots=S.shots.filter(s=>s.life>0);
+  S.banner-=dt;S.hurt-=dt;S.hit-=dt;S.recoil=Math.max(0,S.recoil-dt*9);
+  if(S.hp<=0&&!S.over){
+    S.over=true;S.hp=0;running=false;firing=false;
+    if(S.score>best){best=S.score;store.set('tt-best',best)}
+    showMenu('over');
+  }
+}
+
+/* ---------- drawing ---------- */
+const STARS=Array.from({length:130},()=>[Math.random()*Math.PI*2,.03+Math.random()*1.1,Math.random()*1.6+.4]);
+function poly(pts,fill,stroke){
+  const c=pts.map(p=>toCam(...p));if(c.some(p=>p[2]<.6))return;
+  g.beginPath();c.forEach((p,i)=>{const q=proj(p);i?g.lineTo(q[0],q[1]):g.moveTo(q[0],q[1])});g.closePath();
+  g.fillStyle=fill;g.fill();if(stroke){g.strokeStyle=stroke;g.lineWidth=1.4;g.stroke()}
+}
+function drawTank(e){
+  const d=Math.hypot(e.x,e.z),fx=-e.x/d,fz=-e.z/d,rx=fz,rz=-fx;
+  const P=(r,y,f)=>[e.x+rx*r+fx*f,y,e.z+rz*r+fz*f];
+  const hot=e.flash>0;
+  const box=(w,y0,y1,l,col)=>{
+    const faces=[[[-w,y0,-l],[w,y0,-l],[w,y1,-l],[-w,y1,-l],0],[[-w,y0,-l],[-w,y0,l],[-w,y1,l],[-w,y1,-l],1],
+      [[w,y0,-l],[w,y0,l],[w,y1,l],[w,y1,-l],1],[[-w,y1,-l],[w,y1,-l],[w,y1,l],[-w,y1,l],2],[[-w,y0,l],[w,y0,l],[w,y1,l],[-w,y1,l],0]];
+    faces.map(f=>{const pts=f.slice(0,4).map(v=>P(...v));return {pts,s:f[4],z:pts.reduce((s,p)=>s+toCam(...p)[2],0)}})
+      .sort((a,b)=>b.z-a.z).forEach(f=>poly(f.pts,hot?'#fff':col[f.s],'#ff6b4a'));
+  };
+  box(1.8,0,1.2,2.4,['#4a1c24','#33131b','#63262c']);
+  box(1,1.2,2.1,1.1,['#6b2a2e','#4a1c24','#85353a']);
+  g.beginPath();g.strokeStyle='#ffb09a';g.lineWidth=Math.max(2,.3*F/d);line3(P(0,1.65,1.1),P(0,1.65,3.8));g.stroke();
+}
+function drawDrone(e){
+  const s=1.5,a=e.t*3,hot=e.flash>0;
+  const ring=[0,1,2,3].map(i=>[e.x+Math.cos(a+i*1.5708)*s,e.y,e.z+Math.sin(a+i*1.5708)*s]);
+  const top=[e.x,e.y+s*.7,e.z],bot=[e.x,e.y-s*.7,e.z];
+  const faces=[];
+  for(let i=0;i<4;i++){faces.push([ring[i],ring[(i+1)%4],top,'#7a2a78']);faces.push([ring[i],ring[(i+1)%4],bot,'#421646'])}
+  faces.map(f=>({f,z:f.slice(0,3).reduce((s,p)=>s+toCam(...p)[2],0)})).sort((a,b)=>b.z-a.z)
+    .forEach(({f})=>poly(f.slice(0,3),hot?'#fff':f[3],'#ff7ad9'));
+}
+function draw(){
+  cam();
+  const hz=H/2+Math.tan(pitch)*F;
+  const sky=g.createLinearGradient(0,hz-H,0,hz);sky.addColorStop(0,'#05081a');sky.addColorStop(1,'#2a2358');
+  g.fillStyle=sky;g.fillRect(0,0,W,H);
+  g.fillStyle='#cfd9ff';
+  for(const [az,el,s] of STARS){
+    const p=toCam(Math.sin(az)*Math.cos(el)*500,CAMY+Math.sin(el)*500,Math.cos(az)*Math.cos(el)*500);
+    if(p[2]>1){const q=proj(p);g.fillRect(q[0],q[1],s,s)}
+  }
+  // mountains all the way round
+  const ridge=a=>9+7*Math.abs(Math.sin(a*5))+5*Math.abs(Math.sin(a*11+1));
+  for(let i=0;i<72;i++){
+    const a=i/72*Math.PI*2,b=(i+1)/72*Math.PI*2,R=200;
+    const A=[Math.sin(a)*R,0,Math.cos(a)*R],B=[Math.sin(b)*R,0,Math.cos(b)*R];
+    poly([A,B,[B[0],ridge(b),B[2]],[A[0],ridge(a),A[2]]],'#17183a','#17183a');
+  }
+  g.fillStyle='#0b1020';g.fillRect(0,hz,W,H);
+  g.beginPath();g.strokeStyle='rgba(80,150,255,.28)';g.lineWidth=1;
+  for(let v=-96;v<=96;v+=12){for(let u=-96;u<96;u+=12){line3([v,0,u],[v,0,u+12]);line3([u,0,v],[u+12,0,v])}}
+  g.stroke();
+
+  const things=S.enemies.map(e=>({e,z:toCam(e.x,e.y,e.z)[2]})).filter(t=>t.z>1).sort((a,b)=>b.z-a.z);
+  for(const {e,z} of things){
+    e.air?drawDrone(e):drawTank(e);
+    if(e.hp<e.max){const q=proj(toCam(e.x,e.air?e.y+2:3,e.z)),w=Math.max(24,3*F/z);g.fillStyle='#300';g.fillRect(q[0]-w/2,q[1],w,4);g.fillStyle='#7dff8a';g.fillRect(q[0]-w/2,q[1],w*e.hp/e.max,4)}
+  }
+  for(const p of S.parts){const c=toCam(p.x,p.y,p.z);if(c[2]<1)continue;const q=proj(c),s=Math.min(9,.28*F/c[2]+1);g.fillStyle=p.col;g.fillRect(q[0]-s/2,q[1]-s/2,s,s)}
+
+  drawGun();drawHud();
+}
+function drawGun(){
+  const cx=W/2,k=Math.min(W,H)/390,r=S.recoil*14*k;
+  for(const s of S.shots){
+    g.strokeStyle='#fff0a8';g.lineWidth=3;g.beginPath();g.moveTo(cx+s.side*62*k,H-150*k);g.lineTo(cx,H/2);g.stroke();
+    g.fillStyle='#ffd45e';g.beginPath();g.arc(cx+s.side*62*k,H-150*k,13*k,0,7);g.fill();
+  }
+  for(const s of [-1,1]){
+    g.fillStyle='#39425f';g.strokeStyle='#8d9ac4';g.lineWidth=2;
+    g.beginPath();g.moveTo(cx+s*56*k,H-150*k+r);g.lineTo(cx+s*70*k,H-150*k+r);g.lineTo(cx+s*132*k,H+20);g.lineTo(cx+s*82*k,H+20);g.closePath();g.fill();g.stroke();
+  }
+  g.fillStyle='#232a43';g.beginPath();g.moveTo(cx-170*k,H);g.lineTo(cx-95*k,H-48*k+r);g.lineTo(cx+95*k,H-48*k+r);g.lineTo(cx+170*k,H);g.closePath();g.fill();g.stroke();
+  // heat bar on the gun housing
+  g.fillStyle='#0a0e1c';g.fillRect(cx-60*k,H-30*k,120*k,9);
+  g.fillStyle=S.hot?'#ff5266':'#ffc54d';g.fillRect(cx-60*k,H-30*k,120*k*S.heat,9);
+}
+function safeTop(){return parseFloat(getComputedStyle($('menu')).getPropertyValue('padding-top'))||16}
+let top_=16;
+function drawHud(){
+  const cx=W/2,cy=H/2;
+  g.strokeStyle=S.hit>0?'#fff':'#ffc54d';g.lineWidth=2;
+  g.beginPath();g.arc(cx,cy,22,0,7);
+  for(const [x,y] of [[1,0],[-1,0],[0,1],[0,-1]]){g.moveTo(cx+x*14,cy+y*14);g.lineTo(cx+x*34,cy+y*34)}
+  g.stroke();
+  g.font='700 15px system-ui,sans-serif';g.textBaseline='top';
+  g.textAlign='left';g.fillStyle='#e9efff';g.fillText('SCORE '+S.score,12,top_);g.fillText('WAVE '+S.wave,12,top_+20);
+  g.fillStyle='#300c14';g.fillRect(12,top_+44,90,10);g.fillStyle=S.hp>35?'#7dff8a':'#ff5266';g.fillRect(12,top_+44,90*S.hp/100,10);
+  // radar: up is where the gun points
+  const R=46,rx=W-R-12,ry=top_+R;
+  g.fillStyle='rgba(8,14,32,.8)';g.beginPath();g.arc(rx,ry,R,0,7);g.fill();g.strokeStyle='#4d6bb0';g.stroke();
+  g.fillStyle='rgba(255,197,77,.2)';const half=Math.atan(W/2/F);g.beginPath();g.moveTo(rx,ry);g.arc(rx,ry,R,-Math.PI/2-half,-Math.PI/2+half);g.fill();
+  for(const e of S.enemies){
+    const d=Math.min(Math.hypot(e.x,e.z)/90,.92)*R,a=Math.atan2(e.x,e.z)-yaw;
+    g.fillStyle=e.air?'#ff7ad9':'#ff6b4a';g.beginPath();g.arc(rx+Math.sin(a)*d,ry-Math.cos(a)*d,e.air?3:4,0,7);g.fill();
+  }
+  g.textAlign='center';g.fillStyle='#ffc54d';
+  if(S.banner>0){g.font='800 30px system-ui,sans-serif';g.fillText('WAVE '+S.wave,cx,H*.26)}
+  g.font='700 14px system-ui,sans-serif';
+  if(S.hot){g.fillStyle='#ff5266';g.fillText('OVERHEATED',cx,cy+50)}
+  if(S.hurt>0){g.fillStyle=`rgba(255,40,60,${S.hurt*.6})`;g.fillRect(0,0,W,H)}
+}
+
+/* ---------- loop ---------- */
+let last=0;
+function frame(t){
+  const dt=Math.min((t-last)/1000||0,.05);last=t;
+  if(running&&!paused)update(dt);
+  draw();
+  requestAnimationFrame(frame);
+}
+requestAnimationFrame(frame);
+
+/* ---------- menus ---------- */
+const framed=window.self!==window.top;
+const canTilt=matchMedia('(pointer:coarse)').matches;
+$('note').textContent=canTilt?'Tilt: lean left or right to turn, tip forward or back to aim down or up. Hold the screen to fire. (v3)'
+  :'Drag to aim and hold FIRE. Tilt needs a phone. (v3)';
+// only explain a block after the sensor has actually been tried
+function whyNoTilt(){
+  if(!isSecureContext)return 'No tilt: this address is not https. Open the game from an https link.';
+  if(!window.DeviceOrientationEvent)return 'No tilt: this browser has no motion sensor support.';
+  if(framed)return 'No tilt signal: this page is inside a preview frame. Open your own web link directly in Safari or Chrome.';
+  return 'No tilt signal. Allow motion access for this site, then close the tab and open it again.';
+}
+function labels(){
+  $('sx').value=sensX;$('sy').value=sensY;$('sxv').textContent=sensX.toFixed(1)+'x';$('syv').textContent=sensY.toFixed(1)+'x';
+  $('flipx').textContent='Left/right: '+(flipX?'Flipped':'Normal');$('inv').textContent='Up/down: '+(invert?'Flipped':'Normal');
+}
+function showMenu(kind){
+  top_=Math.max(14,safeTop()-4);
+  $('menu').classList.remove('hide');$('recenter').classList.add('hide');$('fire').classList.add('hide');$('pause').classList.add('hide');
+  const p=kind==='pause';
+  $('title').textContent=p?'Paused':kind==='over'?'Turret down':'Tilt Turret';
+  if(kind==='over')$('msg').textContent=`Score ${S.score}, wave ${S.wave}. Best ${best}.`;
+  if(p)$('msg').textContent=`Score ${S.score}, wave ${S.wave}.`;
+  $('resume').classList.toggle('hide',!p);
+  $('goDrag').classList.toggle('hide',p);
+  $('goTilt').classList.toggle('hide',p||!canTilt);
+  $('goDrag').classList.toggle('main',!canTilt);
+  $('opts').classList.toggle('hide',!canTilt);
+  $('center').classList.toggle('hide',!(p&&mode==='tilt'));
+}
+function play(){
+  $('menu').classList.add('hide');$('pause').classList.remove('hide');
+  $('fire').classList.toggle('hide',mode==='tilt');$('recenter').classList.toggle('hide',mode!=='tilt');
+  paused=false;running=true;firing=false;
+}
+$('goDrag').onclick=()=>{audio();mode='drag';reset();play()};
+$('goTilt').onclick=async()=>{
+  audio();$('msg').textContent='Hold the phone how you want to play. That position becomes center.';
+  if(await enableTilt()){mode='tilt';reset();zero=null;play()}
+  else $('msg').textContent=whyNoTilt();
+};
+$('resume').onclick=()=>{audio();zero=null;play()};
+$('center').onclick=()=>{zero=null;play()};
+$('pause').onclick=()=>{paused=true;firing=false;showMenu('pause')};
+$('sx').oninput=e=>{sensX=+e.target.value;store.set('tt-sx',sensX);labels()};
+$('sy').oninput=e=>{sensY=+e.target.value;store.set('tt-sy',sensY);labels()};
+$('flipx').onclick=()=>{flipX=!flipX;store.set('tt-fx',flipX?'1':'0');labels()};
+// pointerdown so it works while the other thumb is holding fire
+$('recenter').addEventListener('pointerdown',e=>{e.preventDefault();if(tilt)zero={...tilt};buzz(20)});
+$('inv').onclick=()=>{invert=!invert;store.set('tt-inv',invert?'1':'0');labels()};
+document.addEventListener('visibilitychange',()=>{if(document.hidden&&running&&!paused)$('pause').onclick()});
+labels();showMenu('start');
+
+/* ---------- touch and keys ---------- */
+let drag=null,fireId=null;
+$('fire').addEventListener('pointerdown',e=>{e.preventDefault();fireId=e.pointerId;firing=true});
+cv.addEventListener('pointerdown',e=>{
+  if(mode==='tilt'){fireId=e.pointerId;firing=true}
+  else if(!drag)drag={id:e.pointerId,x:e.clientX,y:e.clientY};
+});
+addEventListener('pointermove',e=>{
+  if(!drag||e.pointerId!==drag.id||!running||paused)return;
+  yaw+=(e.clientX-drag.x)/F*1.8;pitch-=(e.clientY-drag.y)/F*1.4;
+  pitch=Math.max(-.35,Math.min(.75,pitch));drag.x=e.clientX;drag.y=e.clientY;
+});
+function up(e){if(e.pointerId===fireId){firing=false;fireId=null}if(drag&&e.pointerId===drag.id)drag=null}
+addEventListener('pointerup',up);addEventListener('pointercancel',up);
+addEventListener('keydown',e=>{keys[e.key]=true;if(e.key===' ')e.preventDefault()});
+addEventListener('keyup',e=>keys[e.key]=false);
+addEventListener('contextmenu',e=>e.preventDefault());
+</script>
+</body>
+</html>
